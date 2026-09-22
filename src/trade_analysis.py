@@ -501,8 +501,11 @@ def calculate_improved_trade_impact(manager_id, trade_week, team_power_data, ros
     }
 
 
-def calculate_manager_grades(trade_impacts, waiver_impacts, team_power_data, roster_grade_data, user_lookup, matchup_data=None, weeks=None):
-    """Calculate comprehensive manager grades based on trades, waivers, and lineup decisions"""
+def calculate_manager_grades(trade_impacts, waiver_impacts, team_power_data, roster_grade_data, user_lookup, matchup_data=None, weeks=None, lineup_efficiency_data=None):
+    """Calculate comprehensive manager grades based on trades, waivers, and lineup decisions.
+
+    `lineup_efficiency_data` is the real actual-vs-optimal-lineup comparison from
+    `src/lineup_analysis.py::calculate_lineup_efficiency()` - see CLAUDE.md section 4.6."""
     print("\nCalculating Manager Performance Grades...")
     
     manager_grades = {}
@@ -534,6 +537,7 @@ def calculate_manager_grades(trade_impacts, waiver_impacts, team_power_data, ros
             'trade_performance': 0.0,
             'waiver_performance': 0.0,
             'lineup_performance': 0.0,
+            'lineup_efficiency_pct': 0.0,
             'overall_grade': 0.0,
             'record': {'wins': 0, 'losses': 0},
             'combined_record': {'wins': 0, 'losses': 0}
@@ -564,9 +568,51 @@ def calculate_manager_grades(trade_impacts, waiver_impacts, team_power_data, ros
                 waiver_scores[manager_id] = []
             waiver_scores[manager_id].append(waiver_score)
     
-    # Populated inside the per-week loop below, then averaged into data['lineup_performance']
-    # in the final summary pass - same pattern trade_scores/waiver_scores already use.
-    lineup_scores_by_manager = defaultdict(list)
+    # Calculate lineup performance (start/sit accuracy) - weight: 15%
+    # Real actual-vs-optimal-lineup comparison (src/lineup_analysis.py), keyed by week so it can
+    # be looked up per week below instead of assumed to be in week order (see CLAUDE.md 4.6).
+    # Loop variables below are `manager_weeks`, not `weeks`, so they don't shadow this
+    # function's own `weeks` parameter (the real analyzed range the per-week loop iterates).
+    lineup_scores_by_week = {}
+    lineup_efficiency_pct = {}
+    lineup_season_score = {}
+    if lineup_efficiency_data:
+        all_efficiencies = [
+            week_data['efficiency']
+            for manager_weeks in lineup_efficiency_data.values()
+            for week_data in manager_weeks.values()
+        ]
+        league_avg_efficiency = (sum(all_efficiencies) / len(all_efficiencies)) if all_efficiencies else 1.0
+        league_std_efficiency = (statistics.pstdev(all_efficiencies)) if len(all_efficiencies) > 1 else 0.0
+
+        for manager_id, manager_weeks in lineup_efficiency_data.items():
+            if manager_id not in manager_grades or not manager_weeks:
+                continue
+            lineup_scores_by_week[manager_id] = {}
+            efficiencies = [w['efficiency'] for w in manager_weeks.values()]
+            lineup_efficiency_pct[manager_id] = sum(efficiencies) / len(efficiencies)
+
+            raw_z_scores = []
+            for week, week_data in manager_weeks.items():
+                if league_std_efficiency > 0:
+                    z_score = (week_data['efficiency'] - league_avg_efficiency) / league_std_efficiency
+                else:
+                    z_score = 0.0
+                raw_z_scores.append(z_score)
+                # Clamped per week (like base_score/trade_score/waiver_score above) since this
+                # feeds straight into that week's own 0-10 weekly_grade snapshot below.
+                lineup_scores_by_week[manager_id][week] = max(0, min(10, 5 + z_score * 2.5))
+
+            # Season summary: clamp once, on the *mean of the raw (unclamped) weekly z-scores* -
+            # not the mean of the already-clamped weekly grades above. A manager with one
+            # catastrophic week (e.g. an empty/bye-only lineup) gets that week's z-score floored
+            # to 0 for the weekly chart, but averaging those floors would silently "forgive" the
+            # rest of that week's real severity and could rank them above a manager who was
+            # simply mediocre-but-consistent all season - confirmed against real league data
+            # (CLAUDE.md 4.6). Mirrors how src/trade_analysis.py's waiver z-scores are already
+            # averaged raw, then clamped once, in calculate_pickup_points_impact().
+            mean_raw_z = sum(raw_z_scores) / len(raw_z_scores)
+            lineup_season_score[manager_id] = max(0, min(10, 5 + mean_raw_z * 2.5))
 
     # Calculate weekly manager grades and records using real data. `weeks` should be the
     # league's real analyzed range (main.py's _determine_analysis_weeks()) - falling back to
@@ -589,25 +635,6 @@ def calculate_manager_grades(trade_impacts, waiver_impacts, team_power_data, ros
         # draft/trade scoring elsewhere in this app - see the bugfix note on power_score below).
         week_power_mean = statistics.mean(week_scores) if week_scores else None
         week_power_stdev = statistics.pstdev(week_scores) if len(week_scores) > 1 else 0.0
-
-        # This week's league-wide *raw fantasy score* spread (distinct from the cumulative power
-        # rating above), used for lineup_score below - how well a manager's actual lineup scored
-        # that single week relative to everyone else that week, not their season-long team
-        # strength (which power_score/base_score already covers). The old lineup_score z-scored
-        # each manager's *cumulative* power rating against a baseline pooled across every manager
-        # AND every week of the season - confirmed against real data that this made nearly every
-        # manager's lineup_performance cluster at ~8.5-9.0/10 regardless of real quality: a power
-        # rating is a running season-to-date average, so almost every manager's later-season
-        # values sit above a baseline dragged down by everyone's low early-season values, making
-        # "above the pooled average" nearly universal rather than a real per-week signal.
-        week_raw_scores = []
-        for manager_id in manager_grades.keys():
-            raw_weekly = team_power_data.get(manager_id, {}).get('weekly_scores', {})
-            raw_score = raw_weekly.get(week, raw_weekly.get(str(week), None))
-            if raw_score is not None:
-                week_raw_scores.append(raw_score)
-        week_raw_mean = statistics.mean(week_raw_scores) if week_raw_scores else None
-        week_raw_stdev = statistics.pstdev(week_raw_scores) if len(week_raw_scores) > 1 else 0.0
 
         for manager_id in manager_grades.keys():
             # Get real performance data
@@ -644,9 +671,8 @@ def calculate_manager_grades(trade_impacts, waiver_impacts, team_power_data, ros
             # next to an Overall Grade of 4.0 with no indication these measure different things.
             # Fixed the actual bug (the grade calculation) rather than papering over it by only
             # relabeling the chart. power_score is z-scored against the league that same week
-            # (same convention lineup_score below uses, against real weekly scores instead of
-            # power ratings, and the same convention waiver/draft/trade scoring use elsewhere);
-            # roster_score needs no rescaling since grade_data is already 0-10 by construction.
+            # (the same convention waiver/draft/trade scoring use elsewhere); roster_score needs
+            # no rescaling since grade_data is already 0-10 by construction.
             if power_data is not None and week_power_stdev > 0:
                 power_score = max(0, min(10, 5 + (power_data - week_power_mean) / week_power_stdev * 2.5))
             else:
@@ -664,21 +690,14 @@ def calculate_manager_grades(trade_impacts, waiver_impacts, team_power_data, ros
             if manager_id in waiver_scores and waiver_scores[manager_id]:
                 week_waiver_score = sum(waiver_scores[manager_id]) / len(waiver_scores[manager_id])
             
-            # Lineup performance for this week - a proxy for "how well did this manager's
-            # lineup do this specific week" (real per-player start/sit accuracy isn't tracked
-            # historically anywhere in this app - src/start_sit.py only ever recommends for the
-            # upcoming week). z-scored against real single-week scores league-wide that same
-            # week, not the cumulative power rating power_score already uses above - reusing the
-            # same input would make this 15%-weighted "lineup" component just a copy of
-            # power_score's 20%, not an independent signal.
-            raw_weekly = team_power_data.get(manager_id, {}).get('weekly_scores', {})
-            raw_score = raw_weekly.get(week, raw_weekly.get(str(week), None))
-            if raw_score is not None and week_raw_stdev > 0:
-                week_lineup_score = max(0, min(10, 5 + (raw_score - week_raw_mean) / week_raw_stdev * 2.5))
-            else:
-                week_lineup_score = 5.0
-            lineup_scores_by_manager[manager_id].append(week_lineup_score)
-            
+            # Lineup performance for this week
+            week_lineup_score = 5.0  # Default neutral (no lineup data for this week, e.g. bye)
+            manager_lineup_weeks = lineup_scores_by_week.get(manager_id, {})
+            if week in manager_lineup_weeks:
+                week_lineup_score = manager_lineup_weeks[week]
+            elif str(week) in manager_lineup_weeks:
+                week_lineup_score = manager_lineup_weeks[str(week)]
+
             # Calculate composite manager grade (0-10 scale)
             weekly_grade = (
                 base_score * 0.4 +           # 40% base performance (power + roster)
@@ -741,8 +760,12 @@ def calculate_manager_grades(trade_impacts, waiver_impacts, team_power_data, ros
                 data['trade_performance'] = sum(trade_scores[manager_id]) / len(trade_scores[manager_id])
             if manager_id in waiver_scores and waiver_scores[manager_id]:
                 data['waiver_performance'] = sum(waiver_scores[manager_id]) / len(waiver_scores[manager_id])
-            if manager_id in lineup_scores_by_manager and lineup_scores_by_manager[manager_id]:
-                data['lineup_performance'] = sum(lineup_scores_by_manager[manager_id]) / len(lineup_scores_by_manager[manager_id])
+            if manager_id in lineup_season_score:
+                data['lineup_performance'] = lineup_season_score[manager_id]
+                # Raw efficiency (actual points / optimal points, 1.0 = perfect start/sit
+                # decisions every week) shown alongside the derived 0-10 score - same
+                # never-collapse-to-an-opaque-score philosophy as the FAAB numbers (CLAUDE.md 4.3).
+                data['lineup_efficiency_pct'] = lineup_efficiency_pct.get(manager_id, 0.0)
         
         manager_name = data.get('name', manager_id)  # Get name or use ID as fallback
         print(f"     {manager_name}: Overall Grade {data['overall_grade']:.1f}/10 " +
@@ -1853,6 +1876,7 @@ def create_manager_grade_visualization(manager_grades, output_dirs=None, team_po
             'slope': slope,
             'overall_grade': data.get('overall_grade', 0),
             'enhanced_overall': sum(enhanced_grades) / len(enhanced_grades),
+            'lineup_efficiency_pct': data.get('lineup_efficiency_pct', 0.0),
             'source': ColumnDataSource(data={
                 'week': jittered_weeks,
                 'grade': enhanced_grades,
@@ -1865,7 +1889,8 @@ def create_manager_grade_visualization(manager_grades, output_dirs=None, team_po
                 'overall_grade': [data.get('overall_grade', 0)] * len(enhanced_grades),
                 'trade_performance': [data.get('trade_performance', 0)] * len(enhanced_grades),
                 'waiver_performance': [data.get('waiver_performance', 0)] * len(enhanced_grades),
-                'lineup_performance': [data.get('lineup_performance', 0)] * len(enhanced_grades)
+                'lineup_performance': [data.get('lineup_performance', 0)] * len(enhanced_grades),
+                'lineup_efficiency_pct': [data.get('lineup_efficiency_pct', 0.0)] * len(enhanced_grades)
             }),
             'trend_source': ColumnDataSource(data={
                 'trend_week': trend_weeks,
@@ -1891,6 +1916,7 @@ def create_manager_grade_visualization(manager_grades, output_dirs=None, team_po
             i + 1,
             team['name'],
             f"{team['enhanced_overall']:.2f}",
+            f"{team['lineup_efficiency_pct'] * 100:.1f}%",
             f"{team['slope']:+.3f}",
             trend_icon
         ])
@@ -1920,7 +1946,8 @@ def create_manager_grade_visualization(manager_grades, output_dirs=None, team_po
         ("Overall Grade", "@overall_grade{0.2f}/10"),
         ("Trade Performance", "@trade_performance{0.2f}/10"),
         ("Waiver Performance", "@waiver_performance{0.2f}/10"),
-        ("Lineup Performance", "@lineup_performance{0.2f}/10")
+        ("Lineup Performance", "@lineup_performance{0.2f}/10"),
+        ("Start/Sit Accuracy", "@lineup_efficiency_pct{0.0%} of optimal points started")
     ])
     
     # Separate hover for trend lines
@@ -2022,6 +2049,7 @@ def create_manager_grade_visualization(manager_grades, output_dirs=None, team_po
         <th style="border-bottom: 1px solid {LINE}; padding: 9px 8px; text-align: center; color: {INK_MUTED};">#</th>
         <th style="border-bottom: 1px solid {LINE}; padding: 9px 8px; text-align: left; color: {INK_MUTED};">Manager</th>
         <th style="border-bottom: 1px solid {LINE}; padding: 9px 8px; text-align: center; color: {INK_MUTED};">Grade</th>
+        <th style="border-bottom: 1px solid {LINE}; padding: 9px 8px; text-align: center; color: {INK_MUTED};">Start/Sit %</th>
         <th style="border-bottom: 1px solid {LINE}; padding: 9px 8px; text-align: center; color: {INK_MUTED};">Trend</th>
         <th style="border-bottom: 1px solid {LINE}; padding: 9px 8px; text-align: center; color: {INK_MUTED};">Direction</th>
     </tr>
@@ -2036,7 +2064,8 @@ def create_manager_grade_visualization(manager_grades, output_dirs=None, team_po
             <td style="border-bottom: 1px solid {LINE}; padding: 9px 8px;">{row[1]}</td>
             <td style="border-bottom: 1px solid {LINE}; padding: 9px 8px; text-align: center; font-weight: 700;">{row[2]}</td>
             <td style="border-bottom: 1px solid {LINE}; padding: 9px 8px; text-align: center; color: {INK_MUTED};">{row[3]}</td>
-            <td style="border-bottom: 1px solid {LINE}; padding: 9px 8px; text-align: center;">{row[4]}</td>
+            <td style="border-bottom: 1px solid {LINE}; padding: 9px 8px; text-align: center; color: {INK_MUTED};">{row[4]}</td>
+            <td style="border-bottom: 1px solid {LINE}; padding: 9px 8px; text-align: center;">{row[5]}</td>
         </tr>"""
 
     leaderboard_html += "</table>"
@@ -2071,6 +2100,9 @@ def create_manager_grade_visualization(manager_grades, output_dirs=None, team_po
                 <strong>start/sit accuracy</strong> (15% - optimal lineup decisions vs. actual
                 ones).
             </p>
+            <p style="{LABEL_STYLE} margin-top: 8px;"><strong>Start/Sit %:</strong> each week's actual starting lineup's
+                points, divided by the most points that roster (starters + bench) could have scored
+                that week - 100% means you started your best possible lineup every week.</p>
             <p style="{LABEL_STYLE} margin-top: 8px;"><strong>Grade Scale:</strong> 8-10 Elite &middot; 6-8 Above Average &middot; 4-6 Average &middot; 2-4 Below Average &middot; 0-2 Poor</p>
             <p style="{LABEL_STYLE}"><strong>Trend Analysis:</strong> Linear regression showing management skill development trajectory</p>
             <p style="{DESCRIPTION_STYLE} margin-top: 8px;">

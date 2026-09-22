@@ -45,6 +45,7 @@ from src.trade_value import build_trade_analyzer
 from src.start_sit import build_start_sit_data, render_start_sit_html
 from src.weekly_awards import build_weekly_awards_report
 from src.weekly_digest import build_weekly_digest_report
+from src.lineup_analysis import calculate_lineup_efficiency
 from src.draft_analysis import (
     get_primary_draft,
     reconstruct_draft_results,
@@ -516,9 +517,15 @@ def run_analysis(username, season, league_id, storage=None, progress_cb=None):
         all_weekly_matchups, all_players, output_dirs,
         faab_ledger=faab_ledger,
     )
+    progress("Calculating lineup efficiency (start/sit accuracy)...")
+    lineup_efficiency_data = calculate_lineup_efficiency(
+        all_weekly_matchups, roster_to_manager, all_players,
+        league_info.get('roster_positions') or []
+    )
     manager_grades = calculate_manager_grades(
         trade_impacts, waiver_impacts, team_power_data, roster_grade_data, user_lookup,
         weeks=weeks_to_fetch,
+        lineup_efficiency_data=lineup_efficiency_data,
     )
     print_trade_analysis_results(trade_impacts, waiver_impacts)
 
