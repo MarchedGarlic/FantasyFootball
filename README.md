@@ -53,7 +53,7 @@ This app currently deploys two ways side by side:
 | Netlify | [NETLIFY_DEPLOYMENT.md](NETLIFY_DEPLOYMENT.md) | Static: analysis pre-run, HTML/JSON committed/built |
 | Render | [RENDER_DEPLOYMENT.md](RENDER_DEPLOYMENT.md) | Live Flask server, analysis on demand |
 
-Azure App Service is prepped but not yet provisioned — see [AZURE_MIGRATION.md](AZURE_MIGRATION.md).
+Azure App Service is the target host going forward — [AZURE_MIGRATION.md](AZURE_MIGRATION.md) has the portal setup steps (create the Web App, startup command, GitHub deploys via Deployment Center, custom domain).
 
 ## Project structure
 
